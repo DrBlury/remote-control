@@ -1,0 +1,26 @@
+[Unit]
+Description=Remote Controller Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=remotecontroller
+WorkingDirectory=/opt/remote-controller
+ExecStart=/usr/local/bin/control-plane \
+  -listen=:8443 \
+  -http-listen=:8080 \
+  -database-url=${DATABASE_URL} \
+  -migrations-dir=/opt/remote-controller/migrations
+Restart=always
+RestartSec=5
+Environment=DATABASE_URL=postgres://remotecontroller:change-me@127.0.0.1:5432/remote_controller?sslmode=disable
+Environment=DEV_OPERATOR_TOKEN=
+Environment=OIDC_ISSUER_URL=
+Environment=OIDC_AUDIENCE=
+Environment=CA_CERT_FILE=/etc/remote-controller/ca.crt
+Environment=SERVER_CERT_FILE=/etc/remote-controller/server.crt
+Environment=SERVER_KEY_FILE=/etc/remote-controller/server.key
+
+[Install]
+WantedBy=multi-user.target

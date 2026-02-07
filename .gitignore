@@ -1,0 +1,20 @@
+# Go
+/bin/
+/build/
+*.test
+*.out
+
+# Frontend
+console/frontend/node_modules/
+console/frontend/dist/
+
+# Local dev certs
+/deploy/dev-certs/
+
+# Local builder profile
+/builder/profile.json
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/

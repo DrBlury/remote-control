@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: remote_controller
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  control-plane:
+    build:
+      context: ..
+      dockerfile: control-plane/Dockerfile
+    depends_on:
+      - postgres
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/remote_controller?sslmode=disable
+      DEV_OPERATOR_TOKEN: dev-token
+      MIGRATIONS_DIR: /app/migrations
+      CA_CERT_FILE: /app/dev-certs/ca.crt
+      SERVER_CERT_FILE: /app/dev-certs/server.crt
+      SERVER_KEY_FILE: /app/dev-certs/server.key
+    ports:
+      - "8443:8443"
+      - "8080:8080"
+    volumes:
+      - ./dev-certs:/app/dev-certs:ro
+
+  agent:
+    build:
+      context: ..
+      dockerfile: agent/Dockerfile
+    depends_on:
+      - control-plane
+    environment:
+      CONTROL_PLANE_ADDR: control-plane:8443
+      AGENT_ID: dev-agent-1
+      AGENT_VERSION: dev
+      API_VERSION: v1
+      CA_CERT_FILE: /app/dev-certs/ca.crt
+      AGENT_CERT_FILE: /app/dev-certs/agent.crt
+      AGENT_KEY_FILE: /app/dev-certs/agent.key
+      CHECKPOINT_PATH: /tmp/checkpoint.json
+    volumes:
+      - ./dev-certs:/app/dev-certs:ro
+
+volumes:
+  pgdata:

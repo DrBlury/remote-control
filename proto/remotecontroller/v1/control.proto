@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package remotecontroller.v1;
+
+option go_package = "github.com/drblury/remote-controller/gen/proto/remotecontroller/v1;remotecontrollerv1";
+
+import "proto/remotecontroller/v1/common.proto";
+
+service ControlAPI {
+  rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse);
+  rpc GetAgent(GetAgentRequest) returns (GetAgentResponse);
+  rpc CreateCommand(CreateCommandRequest) returns (CreateCommandResponse);
+  rpc GetCommand(GetCommandRequest) returns (GetCommandResponse);
+  rpc ListCommands(ListCommandsRequest) returns (ListCommandsResponse);
+  rpc StreamCommandOutput(StreamCommandOutputRequest) returns (stream CommandOutputChunk);
+  rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse);
+  rpc CancelCommand(CancelCommandRequest) returns (CancelCommandResponse);
+}
+
+message ListAgentsRequest {
+  uint32 page_size = 1;
+  uint32 page = 2;
+}
+
+message ListAgentsResponse {
+  repeated Agent agents = 1;
+}
+
+message GetAgentRequest {
+  string agent_id = 1;
+}
+
+message GetAgentResponse {
+  Agent agent = 1;
+}
+
+message CreateCommandRequest {
+  string idempotency_key = 1;
+  CommandSpec spec = 2;
+  repeated string agent_ids = 3;
+}
+
+message CreateCommandResponse {
+  Command command = 1;
+  bool deduplicated = 2;
+}
+
+message GetCommandRequest {
+  string command_id = 1;
+}
+
+message GetCommandResponse {
+  Command command = 1;
+}
+
+message ListCommandsRequest {
+  uint32 page_size = 1;
+  uint32 page = 2;
+}
+
+message ListCommandsResponse {
+  repeated Command commands = 1;
+}
+
+message StreamCommandOutputRequest {
+  string command_target_id = 1;
+  uint64 from_seq = 2;
+}
+
+message ListAuditEventsRequest {
+  uint32 page_size = 1;
+  uint32 page = 2;
+}
+
+message ListAuditEventsResponse {
+  repeated AuditEvent events = 1;
+}
+
+message CancelCommandRequest {
+  string command_id = 1;
+  string reason = 2;
+}
+
+message CancelCommandResponse {
+  bool cancelled = 1;
+}

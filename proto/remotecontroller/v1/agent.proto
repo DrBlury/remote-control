@@ -1,0 +1,97 @@
+syntax = "proto3";
+
+package remotecontroller.v1;
+
+option go_package = "github.com/drblury/remote-controller/gen/proto/remotecontroller/v1;remotecontrollerv1";
+
+import "google/protobuf/timestamp.proto";
+import "proto/remotecontroller/v1/common.proto";
+
+service AgentChannel {
+  rpc ControlStream(stream AgentEnvelope) returns (stream ServerEnvelope);
+}
+
+message AgentEnvelope {
+  oneof payload {
+    AgentHello hello = 1;
+    AgentHeartbeat heartbeat = 2;
+    JobAck job_ack = 3;
+    JobOutput job_output = 4;
+    JobStatus job_status = 5;
+    ReconcileState reconcile_state = 6;
+  }
+}
+
+message ServerEnvelope {
+  oneof payload {
+    ServerHelloAck hello_ack = 1;
+    RunJob run_job = 2;
+    CancelJob cancel_job = 3;
+    ResumeInstruction resume_instruction = 4;
+  }
+}
+
+message AgentHello {
+  AgentIdentity identity = 1;
+}
+
+message ServerHelloAck {
+  string session_id = 1;
+  google.protobuf.Timestamp server_time = 2;
+}
+
+message AgentHeartbeat {
+  google.protobuf.Timestamp sent_at = 1;
+}
+
+message RunJob {
+  string job_id = 1;
+  string command_target_id = 2;
+  CommandSpec spec = 3;
+  google.protobuf.Timestamp issued_at = 4;
+}
+
+message CancelJob {
+  string job_id = 1;
+  string reason = 2;
+}
+
+message JobAck {
+  string job_id = 1;
+  string command_target_id = 2;
+  bool accepted = 3;
+  string reason = 4;
+}
+
+message JobOutput {
+  string job_id = 1;
+  string command_target_id = 2;
+  uint64 seq = 3;
+  string stream = 4;
+  bytes payload = 5;
+}
+
+message JobStatus {
+  string job_id = 1;
+  string command_target_id = 2;
+  CommandTargetStatus status = 3;
+  int32 exit_code = 4;
+  string error_reason = 5;
+  bool deduplicated = 6;
+}
+
+message ReconcileState {
+  repeated ReconcileCompletedJob completed_jobs = 1;
+  repeated string inflight_job_ids = 2;
+}
+
+message ReconcileCompletedJob {
+  string job_id = 1;
+  CommandTargetStatus status = 2;
+  int32 exit_code = 3;
+  string error_reason = 4;
+}
+
+message ResumeInstruction {
+  repeated string known_running_job_ids = 1;
+}

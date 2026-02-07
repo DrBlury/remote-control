@@ -1,0 +1,17 @@
+[Unit]
+Description=Remote Controller Agent
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/remote-controller-agent
+Restart=always
+RestartSec=5
+Environment=CONTROL_PLANE_ADDR=control-plane.example.com:8443
+Environment=CA_CERT_FILE=/etc/remote-controller/ca.crt
+Environment=AGENT_CERT_FILE=/etc/remote-controller/agent.crt
+Environment=AGENT_KEY_FILE=/etc/remote-controller/agent.key
+
+[Install]
+WantedBy=multi-user.target

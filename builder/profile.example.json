@@ -1,0 +1,35 @@
+{
+  "name": "default",
+  "build": {
+    "goos": "linux",
+    "goarch": "amd64",
+    "output_dir": "build/default"
+  },
+  "agent": {
+    "control_plane_address": "control-plane.example.com:8443",
+    "agent_id": "",
+    "agent_version": "v1.0.0",
+    "api_version": "v1",
+    "heartbeat_interval": "5s",
+    "reconnect_base": "1s",
+    "reconnect_max": "60s",
+    "reconnect_jitter": 0.25,
+    "checkpoint_path": "/var/lib/remote-controller/checkpoint.json",
+    "ca_cert_path": "/etc/remote-controller/ca.crt",
+    "cert_path": "/etc/remote-controller/agent.crt",
+    "key_path": "/etc/remote-controller/agent.key"
+  },
+  "remote_host": {
+    "grpc_listen": ":8443",
+    "http_listen": ":8080",
+    "database_url": "postgres://remotecontroller:change-me@127.0.0.1:5432/remote_controller?sslmode=disable",
+    "migrations_dir": "/opt/remote-controller/migrations",
+    "output_retention": "168h",
+    "dev_token": "",
+    "oidc_issuer_url": "",
+    "oidc_audience": "",
+    "ca_cert_path": "/etc/remote-controller/ca.crt",
+    "server_cert_path": "/etc/remote-controller/server.crt",
+    "server_key_path": "/etc/remote-controller/server.key"
+  }
+}

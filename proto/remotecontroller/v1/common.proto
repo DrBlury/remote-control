@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package remotecontroller.v1;
+
+option go_package = "github.com/drblury/remote-controller/gen/proto/remotecontroller/v1;remotecontrollerv1";
+
+import "google/protobuf/timestamp.proto";
+
+enum AgentStatus {
+  AGENT_STATUS_UNSPECIFIED = 0;
+  AGENT_STATUS_OFFLINE = 1;
+  AGENT_STATUS_ONLINE = 2;
+  AGENT_STATUS_STALE = 3;
+}
+
+enum CommandStatus {
+  COMMAND_STATUS_UNSPECIFIED = 0;
+  COMMAND_STATUS_PENDING = 1;
+  COMMAND_STATUS_RUNNING = 2;
+  COMMAND_STATUS_SUCCEEDED = 3;
+  COMMAND_STATUS_FAILED = 4;
+  COMMAND_STATUS_TIMED_OUT = 5;
+  COMMAND_STATUS_CANCELLED = 6;
+}
+
+enum CommandTargetStatus {
+  COMMAND_TARGET_STATUS_UNSPECIFIED = 0;
+  COMMAND_TARGET_STATUS_PENDING = 1;
+  COMMAND_TARGET_STATUS_ASSIGNED = 2;
+  COMMAND_TARGET_STATUS_RUNNING = 3;
+  COMMAND_TARGET_STATUS_SUCCEEDED = 4;
+  COMMAND_TARGET_STATUS_FAILED = 5;
+  COMMAND_TARGET_STATUS_TIMED_OUT = 6;
+  COMMAND_TARGET_STATUS_CANCELLED = 7;
+}
+
+message AgentIdentity {
+  string agent_id = 1;
+  string fingerprint = 2;
+  string hostname = 3;
+  string os = 4;
+  string arch = 5;
+  string agent_version = 6;
+  string api_version = 7;
+  map<string, string> labels = 8;
+}
+
+message CommandSpec {
+  string executable = 1;
+  repeated string args = 2;
+  bool shell = 3;
+  string shell_command = 4;
+  uint32 timeout_seconds = 5;
+  string working_dir = 6;
+  map<string, string> environment = 7;
+}
+
+message Agent {
+  string id = 1;
+  string hostname = 2;
+  string os = 3;
+  string arch = 4;
+  string agent_version = 5;
+  AgentStatus status = 6;
+  google.protobuf.Timestamp last_seen_at = 7;
+}
+
+message Command {
+  string id = 1;
+  string idempotency_key = 2;
+  string created_by = 3;
+  CommandSpec spec = 4;
+  CommandStatus status = 5;
+  repeated CommandTarget targets = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+}
+
+message CommandTarget {
+  string id = 1;
+  string command_id = 2;
+  string agent_id = 3;
+  CommandTargetStatus status = 4;
+  int32 exit_code = 5;
+  string error_reason = 6;
+  google.protobuf.Timestamp started_at = 7;
+  google.protobuf.Timestamp finished_at = 8;
+}
+
+message CommandOutputChunk {
+  string command_target_id = 1;
+  uint64 seq = 2;
+  string stream = 3;
+  bytes payload = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message AuditEvent {
+  uint64 id = 1;
+  string actor_type = 2;
+  string actor_id = 3;
+  string action = 4;
+  string subject_type = 5;
+  string subject_id = 6;
+  string metadata_json = 7;
+  google.protobuf.Timestamp created_at = 8;
+}
