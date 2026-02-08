@@ -20,8 +20,11 @@ const correlationCtxKey ctxKey = "correlation_id"
 const correlationHeader = "x-correlation-id"
 
 type Recorder struct {
-	RequestTotal    *prometheus.CounterVec
-	RequestDuration *prometheus.HistogramVec
+	RequestTotal            *prometheus.CounterVec
+	RequestDuration         *prometheus.HistogramVec
+	ConnectedAgents         prometheus.Gauge
+	DispatchQueueDepth      prometheus.Gauge
+	CommandTerminalOutcomes *prometheus.GaugeVec
 }
 
 func NewRecorder(registry *prometheus.Registry) *Recorder {
@@ -35,12 +38,44 @@ func NewRecorder(registry *prometheus.Registry) *Recorder {
 			Help:    "Duration of gRPC requests in seconds",
 			Buckets: prometheus.DefBuckets,
 		}, []string{"method"}),
+		ConnectedAgents: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "remote_controller_connected_agents",
+			Help: "Number of currently online agents",
+		}),
+		DispatchQueueDepth: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "remote_controller_dispatch_queue_depth",
+			Help: "Number of targets currently pending or assigned for dispatch",
+		}),
+		CommandTerminalOutcomes: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "remote_controller_command_terminal_outcomes_total",
+			Help: "Total command target outcomes by terminal status",
+		}, []string{"status"}),
 	}
 
 	if registry != nil {
-		registry.MustRegister(r.RequestTotal, r.RequestDuration)
+		registry.MustRegister(
+			r.RequestTotal,
+			r.RequestDuration,
+			r.ConnectedAgents,
+			r.DispatchQueueDepth,
+			r.CommandTerminalOutcomes,
+		)
 	}
+	r.SetOperationalMetrics(0, 0, nil)
 	return r
+}
+
+func (r *Recorder) SetOperationalMetrics(connectedAgents, queueDepth int64, terminalOutcomes map[string]int64) {
+	r.ConnectedAgents.Set(float64(connectedAgents))
+	r.DispatchQueueDepth.Set(float64(queueDepth))
+
+	for _, status := range []string{"succeeded", "failed", "timed_out", "cancelled"} {
+		value := int64(0)
+		if terminalOutcomes != nil {
+			value = terminalOutcomes[status]
+		}
+		r.CommandTerminalOutcomes.WithLabelValues(status).Set(float64(value))
+	}
 }
 
 func (r *Recorder) UnaryServerInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {

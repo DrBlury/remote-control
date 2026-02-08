@@ -8,11 +8,15 @@ import (
 )
 
 var ErrAgentOffline = errors.New("agent is not connected")
+var ErrSendQueueFull = errors.New("agent send queue is full")
 
 type Connection struct {
 	AgentID   string
 	SessionID string
 	SendCh    chan *pb.ServerEnvelope
+
+	mu     sync.RWMutex
+	closed bool
 }
 
 type Registry struct {
@@ -37,7 +41,7 @@ func (r *Registry) Register(agentID, sessionID string) *Connection {
 	}
 
 	if old, exists := r.connections[agentID]; exists {
-		close(old.SendCh)
+		old.close()
 	}
 	r.connections[agentID] = conn
 	return conn
@@ -55,7 +59,7 @@ func (r *Registry) Unregister(agentID, sessionID string) {
 		return
 	}
 	delete(r.connections, agentID)
-	close(conn.SendCh)
+	conn.close()
 }
 
 func (r *Registry) Send(agentID string, envelope *pb.ServerEnvelope) error {
@@ -66,12 +70,7 @@ func (r *Registry) Send(agentID string, envelope *pb.ServerEnvelope) error {
 		return ErrAgentOffline
 	}
 
-	select {
-	case conn.SendCh <- envelope:
-		return nil
-	default:
-		return errors.New("agent send queue is full")
-	}
+	return conn.send(envelope)
 }
 
 func (r *Registry) IsOnline(agentID string) bool {
@@ -89,4 +88,31 @@ func (r *Registry) AgentIDs() []string {
 		ids = append(ids, agentID)
 	}
 	return ids
+}
+
+func (c *Connection) send(envelope *pb.ServerEnvelope) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.closed {
+		return ErrAgentOffline
+	}
+
+	select {
+	case c.SendCh <- envelope:
+		return nil
+	default:
+		return ErrSendQueueFull
+	}
+}
+
+func (c *Connection) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return
+	}
+	c.closed = true
+	close(c.SendCh)
 }

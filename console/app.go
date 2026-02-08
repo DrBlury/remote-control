@@ -36,6 +36,8 @@ func NewApp(apiURL string) *App {
 	}
 }
 
+func (a *App) startup(_ context.Context) {}
+
 func (a *App) SetToken(_ context.Context, token string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

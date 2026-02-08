@@ -167,7 +167,12 @@ func (s *AgentService) handleStream(ctx context.Context, stream pb.AgentChannel_
 				s.jobController.HandleCancel(payload.CancelJob.JobId)
 			}
 		case *pb.ServerEnvelope_ResumeInstruction:
-			s.logger.Info("received resume instruction", "known_running_jobs", len(payload.ResumeInstruction.KnownRunningJobIds))
+			cancelled := s.jobController.ReconcileRunning(payload.ResumeInstruction.KnownRunningJobIds)
+			s.logger.Info(
+				"processed resume instruction",
+				"known_running_jobs", len(payload.ResumeInstruction.KnownRunningJobIds),
+				"cancelled_jobs", len(cancelled),
+			)
 		case *pb.ServerEnvelope_HelloAck:
 			// ignore duplicate hello ack
 		default:

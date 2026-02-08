@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -169,16 +170,31 @@ func (s *Server) ControlStream(stream pb.AgentChannel_ControlStreamServer) error
 			if err := s.store.Heartbeat(ctx, agentID); err != nil {
 				s.logger.Error("heartbeat persist failed", "agent_id", agentID, "error", err)
 			}
+			if err := s.dispatcher.DispatchPendingForAgent(ctx, agentID); err != nil {
+				s.logger.Warn("dispatch on heartbeat failed", "agent_id", agentID, "error", err)
+			}
 		case *pb.AgentEnvelope_JobAck:
-			if err := s.dispatcher.HandleJobAck(ctx, payload.JobAck); err != nil {
+			if err := s.dispatcher.HandleJobAck(ctx, agentID, payload.JobAck); err != nil {
 				s.logger.Error("job ack handling failed", "error", err)
 			}
 		case *pb.AgentEnvelope_JobOutput:
+			if payload.JobOutput == nil {
+				continue
+			}
+			owned, err := s.targetOwnedByAgent(ctx, payload.JobOutput.CommandTargetId, agentID)
+			if err != nil {
+				s.logger.Error("job output ownership check failed", "agent_id", agentID, "target_id", payload.JobOutput.CommandTargetId, "error", err)
+				continue
+			}
+			if !owned {
+				s.logger.Warn("ignoring job output for target owned by another agent", "agent_id", agentID, "target_id", payload.JobOutput.CommandTargetId)
+				continue
+			}
 			if err := s.store.AppendOutputChunk(ctx, payload.JobOutput.CommandTargetId, payload.JobOutput.Seq, payload.JobOutput.Stream, payload.JobOutput.Payload); err != nil {
 				s.logger.Error("persist output chunk failed", "target_id", payload.JobOutput.CommandTargetId, "error", err)
 			}
 		case *pb.AgentEnvelope_JobStatus:
-			if err := s.dispatcher.HandleJobStatus(ctx, payload.JobStatus); err != nil {
+			if err := s.dispatcher.HandleJobStatus(ctx, agentID, payload.JobStatus); err != nil {
 				s.logger.Error("job status handling failed", "error", err)
 			}
 		case *pb.AgentEnvelope_ReconcileState:
@@ -194,20 +210,38 @@ func (s *Server) ControlStream(stream pb.AgentChannel_ControlStreamServer) error
 					ErrorReason:     completed.ErrorReason,
 					Deduplicated:    true,
 				}
-				if err := s.dispatcher.HandleJobStatus(ctx, statusEnvelope); err != nil {
+				if err := s.dispatcher.HandleJobStatus(ctx, agentID, statusEnvelope); err != nil {
 					s.logger.Warn("failed to reconcile completed job", "agent_id", agentID, "job_id", completed.JobId, "error", err)
 				}
 			}
-			if len(payload.ReconcileState.InflightJobIds) > 0 {
-				if err := s.registry.Send(agentID, &pb.ServerEnvelope{
-					Payload: &pb.ServerEnvelope_ResumeInstruction{
-						ResumeInstruction: &pb.ResumeInstruction{
-							KnownRunningJobIds: payload.ReconcileState.InflightJobIds,
-						},
-					},
-				}); err != nil {
-					s.logger.Warn("failed to send resume instruction", "agent_id", agentID, "error", err)
+			for _, inflightJobID := range payload.ReconcileState.InflightJobIds {
+				if strings.TrimSpace(inflightJobID) == "" {
+					continue
 				}
+				owned, err := s.targetOwnedByAgent(ctx, inflightJobID, agentID)
+				if err != nil {
+					s.logger.Warn("failed inflight ownership check", "agent_id", agentID, "target_id", inflightJobID, "error", err)
+					continue
+				}
+				if !owned {
+					s.logger.Warn("ignoring inflight target not owned by agent", "agent_id", agentID, "target_id", inflightJobID)
+					continue
+				}
+				if _, err := s.store.MarkTargetRunning(ctx, inflightJobID); err != nil {
+					s.logger.Warn("failed to mark inflight target running", "agent_id", agentID, "target_id", inflightJobID, "error", err)
+				}
+			}
+			serverRunningIDs, err := s.store.ListRunningTargetIDsForAgent(ctx, agentID)
+			if err != nil {
+				s.logger.Warn("failed to list running targets for reconcile", "agent_id", agentID, "error", err)
+			} else if err := s.registry.Send(agentID, &pb.ServerEnvelope{
+				Payload: &pb.ServerEnvelope_ResumeInstruction{
+					ResumeInstruction: &pb.ResumeInstruction{
+						KnownRunningJobIds: serverRunningIDs,
+					},
+				},
+			}); err != nil {
+				s.logger.Warn("failed to send resume instruction", "agent_id", agentID, "error", err)
 			}
 			if err := s.dispatcher.DispatchPendingForAgent(ctx, agentID); err != nil {
 				s.logger.Warn("dispatch after reconcile failed", "agent_id", agentID, "error", err)
@@ -272,6 +306,23 @@ func (s *Server) CreateCommand(ctx context.Context, req *pb.CreateCommandRequest
 	commandRecord, deduplicated, err := s.store.CreateCommand(ctx, req.IdempotencyKey, op.ID, specJSON)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "create command: %v", err)
+	}
+
+	if deduplicated {
+		var existingSpec pb.CommandSpec
+		if err := json.Unmarshal(commandRecord.SpecJSON, &existingSpec); err != nil {
+			return nil, status.Errorf(codes.Internal, "decode existing deduplicated spec: %v", err)
+		}
+		if !proto.Equal(&existingSpec, req.Spec) {
+			return nil, status.Error(codes.AlreadyExists, "idempotency key already exists with a different command payload")
+		}
+		existingTargets, err := s.store.GetCommandTargets(ctx, commandRecord.ID)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "load deduplicated command targets: %v", err)
+		}
+		if !sameAgentTargetSet(existingTargets, req.AgentIds) {
+			return nil, status.Error(codes.AlreadyExists, "idempotency key already exists with a different agent target set")
+		}
 	}
 
 	if !deduplicated {
@@ -427,12 +478,30 @@ func (s *Server) CancelCommand(ctx context.Context, req *pb.CancelCommandRequest
 		return nil, err
 	}
 
+	runningTargets, err := s.store.ListRunningTargetsForCommand(ctx, req.CommandId)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "list running command targets: %v", err)
+	}
+
 	cancelled, err := s.store.CancelCommand(ctx, req.CommandId, req.Reason)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "cancel command: %v", err)
 	}
 
 	if cancelled {
+		for _, target := range runningTargets {
+			if err := s.registry.Send(target.AgentID, &pb.ServerEnvelope{
+				Payload: &pb.ServerEnvelope_CancelJob{
+					CancelJob: &pb.CancelJob{
+						JobId:  target.ID,
+						Reason: req.Reason,
+					},
+				},
+			}); err != nil {
+				s.logger.Warn("failed to forward cancel to agent", "command_id", req.CommandId, "target_id", target.ID, "agent_id", target.AgentID, "error", err, "correlation_id", telemetry.CorrelationID(ctx))
+			}
+		}
+
 		if err := s.auditor.Record(ctx, "operator", op.ID, "command.cancel", "command", req.CommandId, map[string]any{"reason": req.Reason}); err != nil {
 			s.logger.Error("audit cancel command failed", "command_id", req.CommandId, "error", err)
 		}
@@ -459,6 +528,39 @@ func isTerminalTargetStatus(status string) bool {
 	default:
 		return false
 	}
+}
+
+func sameAgentTargetSet(targets []store.CommandTargetRecord, requestedAgentIDs []string) bool {
+	if len(targets) != len(requestedAgentIDs) {
+		return false
+	}
+	counts := make(map[string]int, len(targets))
+	for _, target := range targets {
+		counts[target.AgentID]++
+	}
+	for _, agentID := range requestedAgentIDs {
+		counts[agentID]--
+	}
+	for _, value := range counts {
+		if value != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) targetOwnedByAgent(ctx context.Context, targetID, agentID string) (bool, error) {
+	if strings.TrimSpace(targetID) == "" {
+		return false, nil
+	}
+	target, err := s.store.GetTarget(ctx, targetID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return target.AgentID == agentID, nil
 }
 
 func peerFingerprintAndAddress(ctx context.Context) (fingerprint, remoteAddr string, err error) {

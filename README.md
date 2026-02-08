@@ -36,6 +36,8 @@ flowchart LR
 11. Console pages for agents, command submission/detail with output tail, and audit log listing.
 12. Configurable output retention pruning (`OUTPUT_RETENTION`, default `168h`).
 13. Profile-driven builder for customized agent and remote-host binaries + deployment artifacts.
+14. Secure-by-default control-plane startup (TLS required unless explicit dev-only insecure override).
+15. Operational metrics for connected agents, dispatch queue depth, and command terminal outcomes.
 
 ## Repository layout
 
@@ -99,6 +101,8 @@ Builder outputs:
 - `build/<profile>/artifacts/agent/*`
 - `build/<profile>/artifacts/remote-host/*`
 
+Windows build profiles (`build.goos=windows`) emit `.exe` binaries automatically.
+
 ## Auth
 
 Control API methods require a bearer token.
@@ -111,6 +115,17 @@ OIDC mode:
 - `OIDC_ISSUER_URL=<issuer URL>`
 - `OIDC_AUDIENCE=<client id/audience>`
 - Use bearer OIDC access token in `authorization` metadata.
+
+## TLS policy
+
+The control plane is secure-by-default:
+
+1. `CA_CERT_FILE`, `SERVER_CERT_FILE`, and `SERVER_KEY_FILE` are required.
+2. Insecure mode is dev-only and must be explicitly enabled with `CONTROL_PLANE_ALLOW_INSECURE_DEV=true` or `--allow-insecure-dev`.
+3. Secure mode enforces strict agent mTLS (`RequireAndVerifyClientCert`).
+4. Presence liveness transitions are configurable with:
+   - `AGENT_STALE_AFTER` (default `30s`)
+   - `AGENT_OFFLINE_AFTER` (default `2m`, must exceed stale threshold)
 
 ## Testing notes
 

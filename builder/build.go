@@ -10,6 +10,13 @@ import (
 	"strings"
 )
 
+func BinaryName(base, goos string) string {
+	if strings.EqualFold(goos, "windows") && !strings.HasSuffix(strings.ToLower(base), ".exe") {
+		return base + ".exe"
+	}
+	return base
+}
+
 func BuildAgentBinary(ctx context.Context, repoRoot string, profile Profile, outputPath string) error {
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)

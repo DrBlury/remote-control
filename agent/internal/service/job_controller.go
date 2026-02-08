@@ -71,6 +71,18 @@ func (j *JobController) HandleRunJob(ctx context.Context, send func(*pb.AgentEnv
 		return
 	}
 
+	if j.isRunning(jobID) {
+		_ = send(&pb.AgentEnvelope{
+			Payload: &pb.AgentEnvelope_JobAck{JobAck: &pb.JobAck{
+				JobId:           jobID,
+				CommandTargetId: runJob.CommandTargetId,
+				Accepted:        true,
+				Reason:          "already running",
+			}},
+		})
+		return
+	}
+
 	if !j.tryStartJob(jobID) {
 		_ = send(&pb.AgentEnvelope{
 			Payload: &pb.AgentEnvelope_JobAck{JobAck: &pb.JobAck{
@@ -138,6 +150,36 @@ func (j *JobController) HandleRunJob(ctx context.Context, send func(*pb.AgentEnv
 	}()
 }
 
+func (j *JobController) ReconcileRunning(knownRunningJobIDs []string) []string {
+	known := make(map[string]struct{}, len(knownRunningJobIDs))
+	for _, jobID := range knownRunningJobIDs {
+		if jobID == "" {
+			continue
+		}
+		known[jobID] = struct{}{}
+	}
+
+	cancellations := make(map[string]context.CancelFunc)
+
+	j.mu.Lock()
+	for jobID, cancel := range j.running {
+		if _, exists := known[jobID]; exists {
+			continue
+		}
+		if cancel != nil {
+			cancellations[jobID] = cancel
+		}
+	}
+	j.mu.Unlock()
+
+	cancelledIDs := make([]string, 0, len(cancellations))
+	for jobID, cancel := range cancellations {
+		cancel()
+		cancelledIDs = append(cancelledIDs, jobID)
+	}
+	return cancelledIDs
+}
+
 func (j *JobController) HandleCancel(jobID string) {
 	j.mu.Lock()
 	cancel := j.running[jobID]
@@ -145,6 +187,13 @@ func (j *JobController) HandleCancel(jobID string) {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (j *JobController) isRunning(jobID string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	_, ok := j.running[jobID]
+	return ok
 }
 
 func (j *JobController) InflightIDs() []string {

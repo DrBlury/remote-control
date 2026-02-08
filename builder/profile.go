@@ -3,9 +3,12 @@ package builder
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type Profile struct {
@@ -156,9 +159,6 @@ func applyProfileDefaults(profile *Profile) {
 	if strings.TrimSpace(profile.Agent.ReconnectMax) == "" {
 		profile.Agent.ReconnectMax = defaults.Agent.ReconnectMax
 	}
-	if profile.Agent.ReconnectJitter == 0 {
-		profile.Agent.ReconnectJitter = defaults.Agent.ReconnectJitter
-	}
 	if strings.TrimSpace(profile.Agent.CheckpointPath) == "" {
 		profile.Agent.CheckpointPath = defaults.Agent.CheckpointPath
 	}
@@ -202,20 +202,95 @@ func validateProfile(profile Profile) error {
 	if strings.TrimSpace(profile.Name) == "" {
 		return fmt.Errorf("profile name is required")
 	}
-	if strings.TrimSpace(profile.Agent.ControlPlaneAddress) == "" {
-		return fmt.Errorf("agent.control_plane_address is required")
-	}
-	if profile.Agent.ReconnectJitter < 0 {
-		return fmt.Errorf("agent.reconnect_jitter must be >= 0")
-	}
-	if strings.TrimSpace(profile.RemoteHost.DatabaseURL) == "" {
-		return fmt.Errorf("remote_host.database_url is required")
-	}
 	if strings.TrimSpace(profile.Build.GOOS) == "" || strings.TrimSpace(profile.Build.GOARCH) == "" {
 		return fmt.Errorf("build.goos and build.goarch are required")
 	}
 	if strings.TrimSpace(profile.Build.OutputDir) == "" {
 		return fmt.Errorf("build.output_dir is required")
 	}
+
+	if strings.TrimSpace(profile.Agent.ControlPlaneAddress) == "" {
+		return fmt.Errorf("agent.control_plane_address is required")
+	}
+	if _, _, err := net.SplitHostPort(profile.Agent.ControlPlaneAddress); err != nil {
+		return fmt.Errorf("agent.control_plane_address must be host:port: %w", err)
+	}
+	if _, err := parseDurationField("agent.heartbeat_interval", profile.Agent.HeartbeatInterval); err != nil {
+		return err
+	}
+	if _, err := parseDurationField("agent.reconnect_base", profile.Agent.ReconnectBase); err != nil {
+		return err
+	}
+	if _, err := parseDurationField("agent.reconnect_max", profile.Agent.ReconnectMax); err != nil {
+		return err
+	}
+	if profile.Agent.ReconnectJitter < 0 {
+		return fmt.Errorf("agent.reconnect_jitter must be >= 0")
+	}
+	if profile.Agent.ReconnectJitter > 1 {
+		return fmt.Errorf("agent.reconnect_jitter must be <= 1")
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{name: "agent.checkpoint_path", value: profile.Agent.CheckpointPath},
+		{name: "agent.ca_cert_path", value: profile.Agent.CACertPath},
+		{name: "agent.cert_path", value: profile.Agent.CertPath},
+		{name: "agent.key_path", value: profile.Agent.KeyPath},
+	} {
+		if strings.TrimSpace(field.value) == "" {
+			return fmt.Errorf("%s is required", field.name)
+		}
+	}
+
+	if strings.TrimSpace(profile.RemoteHost.DatabaseURL) == "" {
+		return fmt.Errorf("remote_host.database_url is required")
+	}
+	parsedURL, err := url.Parse(profile.RemoteHost.DatabaseURL)
+	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
+		if err == nil {
+			err = fmt.Errorf("missing URL scheme or host")
+		}
+		return fmt.Errorf("remote_host.database_url must be a valid URL: %w", err)
+	}
+	if _, _, err := net.SplitHostPort(profile.RemoteHost.GRPCListen); err != nil {
+		return fmt.Errorf("remote_host.grpc_listen must be host:port: %w", err)
+	}
+	if _, _, err := net.SplitHostPort(profile.RemoteHost.HTTPListen); err != nil {
+		return fmt.Errorf("remote_host.http_listen must be host:port: %w", err)
+	}
+	if _, err := parseDurationField("remote_host.output_retention", profile.RemoteHost.OutputRetention); err != nil {
+		return err
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{name: "remote_host.migrations_dir", value: profile.RemoteHost.MigrationsDir},
+		{name: "remote_host.ca_cert_path", value: profile.RemoteHost.CACertPath},
+		{name: "remote_host.server_cert_path", value: profile.RemoteHost.ServerCertPath},
+		{name: "remote_host.server_key_path", value: profile.RemoteHost.ServerKeyPath},
+	} {
+		if strings.TrimSpace(field.value) == "" {
+			return fmt.Errorf("%s is required", field.name)
+		}
+	}
+
 	return nil
+}
+
+func parseDurationField(name, raw string) (time.Duration, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return 0, fmt.Errorf("%s is required", name)
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a valid duration: %w", name, err)
+	}
+	if duration <= 0 {
+		return 0, fmt.Errorf("%s must be > 0", name)
+	}
+	return duration, nil
 }

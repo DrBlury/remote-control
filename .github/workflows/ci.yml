@@ -48,9 +48,17 @@ jobs:
         working-directory: console/frontend
         run: npm ci
 
+      - name: Frontend type-check
+        working-directory: console/frontend
+        run: npm run check
+
       - name: Frontend build
         working-directory: console/frontend
         run: npm run build
+
+      - name: Console build
+        working-directory: console
+        run: go build ./...
 
       - name: Lint
         run: make lint

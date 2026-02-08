@@ -254,6 +254,156 @@ func TestCommandStateMachineTransitions(t *testing.T) {
 	}
 }
 
+func TestUpdateAgentLivenessTransitions(t *testing.T) {
+	dsn := mustCreateTestDatabase(t)
+	st, err := New(dsn)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := ApplyMigrationsFromDir(ctx, st.DB(), migrationsDir(t)); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+
+	agents := []AgentRecord{
+		{ID: "agent-live", Fingerprint: "fp-live", Hostname: "host-live", OS: "linux", Arch: "amd64", AgentVersion: "test"},
+		{ID: "agent-stale", Fingerprint: "fp-stale", Hostname: "host-stale", OS: "linux", Arch: "amd64", AgentVersion: "test"},
+		{ID: "agent-offline", Fingerprint: "fp-offline", Hostname: "host-offline", OS: "linux", Arch: "amd64", AgentVersion: "test"},
+	}
+	for _, agent := range agents {
+		if err := st.UpsertAgent(ctx, agent); err != nil {
+			t.Fatalf("upsert agent %s: %v", agent.ID, err)
+		}
+	}
+
+	if _, err := st.DB().ExecContext(ctx, `
+		UPDATE agents
+		SET last_seen_at = now() - interval '90 seconds', status = $2
+		WHERE id = $1
+	`, "agent-stale", AgentStatusOnline); err != nil {
+		t.Fatalf("set stale heartbeat age: %v", err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `
+		UPDATE agents
+		SET last_seen_at = now() - interval '10 minutes', status = $2
+		WHERE id = $1
+	`, "agent-offline", AgentStatusOnline); err != nil {
+		t.Fatalf("set offline heartbeat age: %v", err)
+	}
+
+	staleMarked, offlineMarked, err := st.UpdateAgentLiveness(ctx, 30*time.Second, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("update liveness: %v", err)
+	}
+	if staleMarked != 1 {
+		t.Fatalf("expected 1 stale transition, got %d", staleMarked)
+	}
+	if offlineMarked != 1 {
+		t.Fatalf("expected 1 offline transition, got %d", offlineMarked)
+	}
+
+	staleAgent, err := st.GetAgent(ctx, "agent-stale")
+	if err != nil {
+		t.Fatalf("get stale agent: %v", err)
+	}
+	if staleAgent.Status != AgentStatusStale {
+		t.Fatalf("expected stale status, got %s", staleAgent.Status)
+	}
+
+	offlineAgent, err := st.GetAgent(ctx, "agent-offline")
+	if err != nil {
+		t.Fatalf("get offline agent: %v", err)
+	}
+	if offlineAgent.Status != AgentStatusOffline {
+		t.Fatalf("expected offline status, got %s", offlineAgent.Status)
+	}
+}
+
+func TestOperationalCountQueries(t *testing.T) {
+	dsn := mustCreateTestDatabase(t)
+	st, err := New(dsn)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := ApplyMigrationsFromDir(ctx, st.DB(), migrationsDir(t)); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+
+	if err := st.EnsureRole(ctx, "operator"); err != nil {
+		t.Fatalf("ensure role: %v", err)
+	}
+	if err := st.EnsureOperator(ctx, "metrics-user", "Metrics User"); err != nil {
+		t.Fatalf("ensure operator: %v", err)
+	}
+	if err := st.EnsureRoleBinding(ctx, "metrics-user", "operator"); err != nil {
+		t.Fatalf("ensure role binding: %v", err)
+	}
+	for _, agent := range []AgentRecord{
+		{ID: "agent-metrics-1", Fingerprint: "fp-metrics-1", Hostname: "host-1", OS: "linux", Arch: "amd64", AgentVersion: "test"},
+		{ID: "agent-metrics-2", Fingerprint: "fp-metrics-2", Hostname: "host-2", OS: "linux", Arch: "amd64", AgentVersion: "test"},
+		{ID: "agent-metrics-3", Fingerprint: "fp-metrics-3", Hostname: "host-3", OS: "linux", Arch: "amd64", AgentVersion: "test"},
+	} {
+		if err := st.UpsertAgent(ctx, agent); err != nil {
+			t.Fatalf("upsert agent %s: %v", agent.ID, err)
+		}
+	}
+
+	specJSON, _ := json.Marshal(map[string]any{"executable": "/bin/echo", "args": []string{"metrics"}})
+	command, _, err := st.CreateCommand(ctx, "metrics-key", "metrics-user", specJSON)
+	if err != nil {
+		t.Fatalf("create command: %v", err)
+	}
+	targets, err := st.CreateCommandTargets(ctx, command.ID, []string{"agent-metrics-1", "agent-metrics-2", "agent-metrics-3"})
+	if err != nil {
+		t.Fatalf("create targets: %v", err)
+	}
+	if len(targets) != 3 {
+		t.Fatalf("expected 3 targets, got %d", len(targets))
+	}
+
+	if _, err := st.MarkTargetAssigned(ctx, targets[0].ID); err != nil {
+		t.Fatalf("mark assigned: %v", err)
+	}
+	if _, err := st.MarkTargetRunning(ctx, targets[1].ID); err != nil {
+		t.Fatalf("mark running: %v", err)
+	}
+	exitCode := int32(0)
+	if _, err := st.CompleteTarget(ctx, targets[1].ID, TargetStatusSucceeded, &exitCode, ""); err != nil {
+		t.Fatalf("complete succeeded: %v", err)
+	}
+
+	agentCounts, err := st.CountAgentsByStatus(ctx)
+	if err != nil {
+		t.Fatalf("count agents by status: %v", err)
+	}
+	if agentCounts[AgentStatusOnline] != 3 {
+		t.Fatalf("expected 3 online agents, got %d", agentCounts[AgentStatusOnline])
+	}
+
+	queueDepth, err := st.CountDispatchQueueDepth(ctx)
+	if err != nil {
+		t.Fatalf("count queue depth: %v", err)
+	}
+	if queueDepth != 2 {
+		t.Fatalf("expected queue depth 2 (pending+assigned), got %d", queueDepth)
+	}
+
+	terminalCounts, err := st.CountTerminalCommandTargets(ctx)
+	if err != nil {
+		t.Fatalf("count terminal outcomes: %v", err)
+	}
+	if terminalCounts[TargetStatusSucceeded] != 1 {
+		t.Fatalf("expected 1 succeeded terminal target, got %d", terminalCounts[TargetStatusSucceeded])
+	}
+}
+
 func mustCreateTestDatabase(t *testing.T) string {
 	t.Helper()
 	base := os.Getenv("TEST_DATABASE_URL")

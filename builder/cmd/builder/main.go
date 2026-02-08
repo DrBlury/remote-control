@@ -90,7 +90,7 @@ func runBuildAgent(args []string) error {
 
 	target := *output
 	if target == "" {
-		target = filepath.Join(profile.Build.OutputDir, "bin", "remote-controller-agent")
+		target = filepath.Join(profile.Build.OutputDir, "bin", builder.BinaryName("remote-controller-agent", profile.Build.GOOS))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -115,7 +115,7 @@ func runBuildRemoteHost(args []string) error {
 
 	target := *output
 	if target == "" {
-		target = filepath.Join(profile.Build.OutputDir, "bin", "control-plane")
+		target = filepath.Join(profile.Build.OutputDir, "bin", builder.BinaryName("control-plane", profile.Build.GOOS))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -146,13 +146,13 @@ func runBuildAll(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
-	agentOut := filepath.Join(profile.Build.OutputDir, "bin", "remote-controller-agent")
+	agentOut := filepath.Join(profile.Build.OutputDir, "bin", builder.BinaryName("remote-controller-agent", profile.Build.GOOS))
 	if err := builder.BuildAgentBinary(ctx, *repoRoot, profile, agentOut); err != nil {
 		return err
 	}
 	fmt.Printf("built custom agent binary: %s\n", agentOut)
 
-	remoteOut := filepath.Join(profile.Build.OutputDir, "bin", "control-plane")
+	remoteOut := filepath.Join(profile.Build.OutputDir, "bin", builder.BinaryName("control-plane", profile.Build.GOOS))
 	if err := builder.BuildRemoteHostBinary(ctx, *repoRoot, profile, remoteOut); err != nil {
 		return err
 	}

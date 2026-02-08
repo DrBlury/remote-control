@@ -93,6 +93,60 @@ func (s *Store) Heartbeat(ctx context.Context, agentID string) error {
 	return nil
 }
 
+func (s *Store) UpdateAgentLiveness(ctx context.Context, staleAfter, offlineAfter time.Duration) (staleCount int64, offlineCount int64, err error) {
+	if staleAfter <= 0 {
+		return 0, 0, fmt.Errorf("staleAfter must be > 0")
+	}
+	if offlineAfter <= 0 {
+		return 0, 0, fmt.Errorf("offlineAfter must be > 0")
+	}
+	if offlineAfter <= staleAfter {
+		return 0, 0, fmt.Errorf("offlineAfter must be greater than staleAfter")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("begin liveness tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	offlineCutoff := time.Now().Add(-offlineAfter)
+	offlineRes, err := tx.ExecContext(ctx, `
+		UPDATE agents
+		SET status = $2, updated_at = now()
+		WHERE status IN ($3, $4)
+		AND (last_seen_at IS NULL OR last_seen_at < $1)
+	`, offlineCutoff, AgentStatusOffline, AgentStatusOnline, AgentStatusStale)
+	if err != nil {
+		return 0, 0, fmt.Errorf("update offline agents: %w", err)
+	}
+	offlineCount, err = offlineRes.RowsAffected()
+	if err != nil {
+		return 0, 0, fmt.Errorf("offline rows affected: %w", err)
+	}
+
+	staleCutoff := time.Now().Add(-staleAfter)
+	staleRes, err := tx.ExecContext(ctx, `
+		UPDATE agents
+		SET status = $2, updated_at = now()
+		WHERE status = $3
+		AND last_seen_at IS NOT NULL
+		AND last_seen_at < $1
+	`, staleCutoff, AgentStatusStale, AgentStatusOnline)
+	if err != nil {
+		return 0, 0, fmt.Errorf("update stale agents: %w", err)
+	}
+	staleCount, err = staleRes.RowsAffected()
+	if err != nil {
+		return 0, 0, fmt.Errorf("stale rows affected: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("commit liveness tx: %w", err)
+	}
+	return staleCount, offlineCount, nil
+}
+
 func (s *Store) EndSession(ctx context.Context, sessionID, reason string) error {
 	_, err := s.db.ExecContext(ctx, `
 		WITH ended AS (
@@ -187,6 +241,38 @@ func (s *Store) ListAgents(ctx context.Context, pageSize, page uint32) ([]AgentR
 		return nil, fmt.Errorf("iterate agents: %w", err)
 	}
 	return agents, nil
+}
+
+func (s *Store) CountAgentsByStatus(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT status, COUNT(*)
+		FROM agents
+		GROUP BY status
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("count agents by status: %w", err)
+	}
+	defer rows.Close()
+
+	counts := map[string]int64{
+		AgentStatusOnline:  0,
+		AgentStatusStale:   0,
+		AgentStatusOffline: 0,
+	}
+	for rows.Next() {
+		var (
+			status string
+			count  int64
+		)
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, fmt.Errorf("scan agent status count: %w", err)
+		}
+		counts[status] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate agent status counts: %w", err)
+	}
+	return counts, nil
 }
 
 func (s *Store) EnsureOperator(ctx context.Context, operatorID, displayName string) error {
@@ -384,6 +470,41 @@ func (s *Store) GetCommandTargets(ctx context.Context, commandID string) ([]Comm
 	return targets, nil
 }
 
+func (s *Store) ListRunningTargetsForCommand(ctx context.Context, commandID string) ([]CommandTargetRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, command_id, agent_id, status, exit_code, error_reason, started_at, finished_at
+		FROM command_targets
+		WHERE command_id = $1 AND status = $2
+		ORDER BY created_at ASC
+	`, commandID, TargetStatusRunning)
+	if err != nil {
+		return nil, fmt.Errorf("query running command targets: %w", err)
+	}
+	defer rows.Close()
+
+	targets := make([]CommandTargetRecord, 0)
+	for rows.Next() {
+		var target CommandTargetRecord
+		if err := rows.Scan(
+			&target.ID,
+			&target.CommandID,
+			&target.AgentID,
+			&target.Status,
+			&target.ExitCode,
+			&target.ErrorReason,
+			&target.StartedAt,
+			&target.FinishedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan running command target: %w", err)
+		}
+		targets = append(targets, target)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate running command targets: %w", err)
+	}
+	return targets, nil
+}
+
 func (s *Store) CreateCommandTargets(ctx context.Context, commandID string, agentIDs []string) ([]CommandTargetRecord, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -458,6 +579,18 @@ func (s *Store) ListDispatchableTargetsForAgent(ctx context.Context, agentID str
 	return result, nil
 }
 
+func (s *Store) CountDispatchQueueDepth(ctx context.Context) (int64, error) {
+	var count int64
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM command_targets
+		WHERE status IN ($1, $2)
+	`, TargetStatusPending, TargetStatusAssigned).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count dispatch queue depth: %w", err)
+	}
+	return count, nil
+}
+
 func (s *Store) MarkTargetAssigned(ctx context.Context, targetID string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE command_targets
@@ -498,6 +631,32 @@ func (s *Store) MarkTargetRunning(ctx context.Context, targetID string) (bool, e
 		}
 	}
 	return rows == 1, nil
+}
+
+func (s *Store) ListRunningTargetIDsForAgent(ctx context.Context, agentID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id
+		FROM command_targets
+		WHERE agent_id = $1 AND status = $2
+		ORDER BY created_at ASC
+	`, agentID, TargetStatusRunning)
+	if err != nil {
+		return nil, fmt.Errorf("list running targets for agent: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]string, 0)
+	for rows.Next() {
+		var targetID string
+		if err := rows.Scan(&targetID); err != nil {
+			return nil, fmt.Errorf("scan running target id: %w", err)
+		}
+		result = append(result, targetID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate running targets for agent: %w", err)
+	}
+	return result, nil
 }
 
 func (s *Store) CompleteTarget(ctx context.Context, targetID string, status string, exitCode *int32, errorReason string) (bool, error) {
@@ -542,6 +701,40 @@ func (s *Store) CompleteTarget(ctx context.Context, targetID string, status stri
 		return false, fmt.Errorf("commit complete target tx: %w", err)
 	}
 	return true, nil
+}
+
+func (s *Store) CountTerminalCommandTargets(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT status, COUNT(*)
+		FROM command_targets
+		WHERE status IN ($1, $2, $3, $4)
+		GROUP BY status
+	`, TargetStatusSucceeded, TargetStatusFailed, TargetStatusTimedOut, TargetStatusCancelled)
+	if err != nil {
+		return nil, fmt.Errorf("count terminal command targets: %w", err)
+	}
+	defer rows.Close()
+
+	counts := map[string]int64{
+		TargetStatusSucceeded: 0,
+		TargetStatusFailed:    0,
+		TargetStatusTimedOut:  0,
+		TargetStatusCancelled: 0,
+	}
+	for rows.Next() {
+		var (
+			status string
+			count  int64
+		)
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, fmt.Errorf("scan terminal target count: %w", err)
+		}
+		counts[status] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate terminal target counts: %w", err)
+	}
+	return counts, nil
 }
 
 func (s *Store) updateCommandStatusByTarget(ctx context.Context, targetID string) (bool, error) {

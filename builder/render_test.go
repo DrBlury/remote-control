@@ -42,3 +42,22 @@ func TestWriteArtifacts(t *testing.T) {
 		t.Fatalf("unexpected content: %q", payload)
 	}
 }
+
+func TestRenderArtifactsIncludesDeploymentBundleForAgentAndRemoteHost(t *testing.T) {
+	artifacts := RenderArtifacts(DefaultProfile())
+
+	required := []string{
+		"agent/agent.env",
+		"agent/remote-controller-agent.service",
+		"agent/install-agent.sh",
+		"remote-host/control-plane.env",
+		"remote-host/remote-controller-control-plane.service",
+		"remote-host/install-control-plane.sh",
+		"remote-host/docker-compose.override.yml",
+	}
+	for _, key := range required {
+		if _, ok := artifacts[key]; !ok {
+			t.Fatalf("missing required artifact %q", key)
+		}
+	}
+}

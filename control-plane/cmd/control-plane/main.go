@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,6 +35,8 @@ var (
 	defaultDevToken        = "dev-token"
 	defaultMigrationsDir   = "migrations"
 	defaultOutputRetention = "168h"
+	defaultStaleAfter      = "30s"
+	defaultOfflineAfter    = "2m"
 )
 
 func main() {
@@ -47,11 +51,18 @@ func main() {
 		serverKey       = flag.String("SERVER_KEY_FILE", envOrDefault("SERVER_KEY_FILE", ""), "server TLS key file")
 		httpListen      = flag.String("http-listen", envOrDefault("CONTROL_PLANE_HTTP_LISTEN", defaultHTTPListenAddr), "HTTP listen address for health/readiness/metrics")
 		outputRetention = flag.Duration("output-retention", durationOrDefault("OUTPUT_RETENTION", parseDurationOr(defaultOutputRetention, 7*24*time.Hour)), "retention window for command output chunks")
+		staleAfter      = flag.Duration("presence-stale-after", durationOrDefault("AGENT_STALE_AFTER", parseDurationOr(defaultStaleAfter, 30*time.Second)), "duration after last heartbeat before an online agent is marked stale")
+		offlineAfter    = flag.Duration("presence-offline-after", durationOrDefault("AGENT_OFFLINE_AFTER", parseDurationOr(defaultOfflineAfter, 2*time.Minute)), "duration after last heartbeat before a stale/online agent is marked offline")
 		migrationsDir   = flag.String("migrations-dir", envOrDefault("MIGRATIONS_DIR", defaultMigrationsDir), "directory containing SQL migrations")
+		allowInsecure   = flag.Bool("allow-insecure-dev", boolOrDefault("CONTROL_PLANE_ALLOW_INSECURE_DEV", false), "allow development mode without TLS/mTLS (unsafe)")
 	)
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := validatePresenceThresholds(*staleAfter, *offlineAfter); err != nil {
+		logger.Error("invalid presence thresholds", "error", err)
+		os.Exit(1)
+	}
 
 	st, err := store.New(*databaseURL)
 	if err != nil {
@@ -95,7 +106,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	tlsConfig, err := loadTLSConfig(*caCertFile, *serverCert, *serverKey)
+	tlsConfig, err := loadTLSConfig(*caCertFile, *serverCert, *serverKey, *allowInsecure)
 	if err != nil {
 		logger.Error("failed to load TLS configuration", "error", err)
 		os.Exit(1)
@@ -111,7 +122,7 @@ func main() {
 	if tlsConfig != nil {
 		grpcOptions = append(grpcOptions, grpc.Creds(credentials.NewTLS(tlsConfig)))
 	} else {
-		logger.Warn("starting control plane without TLS; set cert files for production")
+		logger.Warn("INSECURE DEVELOPMENT MODE ENABLED: control plane is running without TLS/mTLS", "allow_insecure_dev", *allowInsecure)
 	}
 
 	grpcSrv := grpc.NewServer(grpcOptions...)
@@ -127,8 +138,10 @@ func main() {
 
 	httpSrv := httpapi.New(*httpListen, st.DB(), metricsRegistry, logger)
 	httpSrv.Start()
-	stopRetention := make(chan struct{})
-	go runOutputRetentionLoop(st, *outputRetention, logger, stopRetention)
+	stopMaintenance := make(chan struct{})
+	go runOutputRetentionLoop(st, *outputRetention, logger, stopMaintenance)
+	go runPresenceReconcilerLoop(st, *staleAfter, *offlineAfter, logger, stopMaintenance)
+	go runOperationalMetricsLoop(st, telemetryRecorder, logger, stopMaintenance)
 
 	go func() {
 		logger.Info("control-plane listening", "address", *listenAddr)
@@ -158,15 +171,32 @@ func main() {
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
-	close(stopRetention)
+	close(stopMaintenance)
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("http server shutdown failed", "error", err)
 	}
 }
 
-func loadTLSConfig(caCertFile, serverCertFile, serverKeyFile string) (*tls.Config, error) {
-	if caCertFile == "" || serverCertFile == "" || serverKeyFile == "" {
-		return nil, nil
+func loadTLSConfig(caCertFile, serverCertFile, serverKeyFile string, allowInsecure bool) (*tls.Config, error) {
+	caCertFile = strings.TrimSpace(caCertFile)
+	serverCertFile = strings.TrimSpace(serverCertFile)
+	serverKeyFile = strings.TrimSpace(serverKeyFile)
+
+	missing := make([]string, 0, 3)
+	if caCertFile == "" {
+		missing = append(missing, "CA_CERT_FILE")
+	}
+	if serverCertFile == "" {
+		missing = append(missing, "SERVER_CERT_FILE")
+	}
+	if serverKeyFile == "" {
+		missing = append(missing, "SERVER_KEY_FILE")
+	}
+	if len(missing) > 0 {
+		if allowInsecure {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("TLS is required by default; provide %s or set --allow-insecure-dev for local development only", strings.Join(missing, ", "))
 	}
 
 	cert, err := tls.LoadX509KeyPair(serverCertFile, serverKeyFile)
@@ -188,7 +218,7 @@ func loadTLSConfig(caCertFile, serverCertFile, serverKeyFile string) (*tls.Confi
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{cert},
 		ClientCAs:    caPool,
-		ClientAuth:   tls.VerifyClientCertIfGiven,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
 	}, nil
 }
 
@@ -217,6 +247,18 @@ func durationOrDefault(name string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func boolOrDefault(name string, fallback bool) bool {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(value)
 	if err != nil {
 		return fallback
 	}
@@ -257,4 +299,83 @@ func runOutputRetentionLoop(st *store.Store, retention time.Duration, logger *sl
 			}
 		}
 	}
+}
+
+func runPresenceReconcilerLoop(st *store.Store, staleAfter, offlineAfter time.Duration, logger *slog.Logger, stop <-chan struct{}) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	reconcile := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		markedStale, markedOffline, err := st.UpdateAgentLiveness(ctx, staleAfter, offlineAfter)
+		if err != nil {
+			logger.Warn("presence liveness reconciliation failed", "error", err)
+			return
+		}
+		if markedStale > 0 || markedOffline > 0 {
+			logger.Info("presence liveness reconciliation complete", "marked_stale", markedStale, "marked_offline", markedOffline, "stale_after", staleAfter.String(), "offline_after", offlineAfter.String())
+		}
+	}
+
+	reconcile()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			reconcile()
+		}
+	}
+}
+
+func runOperationalMetricsLoop(st *store.Store, recorder *telemetry.Recorder, logger *slog.Logger, stop <-chan struct{}) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	update := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		agentCounts, err := st.CountAgentsByStatus(ctx)
+		if err != nil {
+			logger.Warn("metrics agent count query failed", "error", err)
+			return
+		}
+		queueDepth, err := st.CountDispatchQueueDepth(ctx)
+		if err != nil {
+			logger.Warn("metrics queue depth query failed", "error", err)
+			return
+		}
+		terminalCounts, err := st.CountTerminalCommandTargets(ctx)
+		if err != nil {
+			logger.Warn("metrics terminal outcome query failed", "error", err)
+			return
+		}
+
+		recorder.SetOperationalMetrics(agentCounts[store.AgentStatusOnline], queueDepth, terminalCounts)
+	}
+
+	update()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			update()
+		}
+	}
+}
+
+func validatePresenceThresholds(staleAfter, offlineAfter time.Duration) error {
+	if staleAfter <= 0 {
+		return fmt.Errorf("presence stale threshold must be > 0")
+	}
+	if offlineAfter <= 0 {
+		return fmt.Errorf("presence offline threshold must be > 0")
+	}
+	if offlineAfter <= staleAfter {
+		return fmt.Errorf("presence offline threshold must be greater than stale threshold")
+	}
+	return nil
 }
