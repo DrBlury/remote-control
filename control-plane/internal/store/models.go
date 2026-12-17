@@ -41,12 +41,34 @@ type AgentRecord struct {
 	Labels       map[string]string
 	Status       string
 	LastSeenAt   sql.NullTime
+	CreatedAt    time.Time
 }
 
 type SessionRecord struct {
-	ID         string
-	AgentID    string
-	RemoteAddr string
+	ID               string
+	AgentID          string
+	RemoteAddr       string
+	ConnectedAt      time.Time
+	DisconnectedAt   sql.NullTime
+	DisconnectReason sql.NullString
+}
+
+// AgentTargetRecord is a command target joined with its command, used for an
+// agent's execution history.
+type AgentTargetRecord struct {
+	CommandTargetRecord
+	CommandSpecJSON json.RawMessage
+	CommandStatus   string
+	CreatedBy       string
+	CreatedAt       time.Time
+}
+
+// CommandFilter narrows command listings.
+type CommandFilter struct {
+	Status   string
+	AgentID  string
+	PageSize uint32
+	Page     uint32
 }
 
 type CommandRecord struct {

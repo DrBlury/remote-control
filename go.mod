@@ -1,6 +1,6 @@
 module github.com/drblury/remote-controller
 
-go 1.23
+go 1.24.0
 
 require (
 	google.golang.org/grpc v1.69.2

@@ -1,0 +1,10 @@
+.git
+**/node_modules
+agent/target
+**/.DS_Store
+bin/
+build/
+deploy/dev-certs/
+builder/profile.json
+control-plane/internal/webui/dist/*
+!control-plane/internal/webui/dist/.gitkeep

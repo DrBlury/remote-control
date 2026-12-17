@@ -9,6 +9,11 @@ import "proto/remotecontroller/v1/common.proto";
 
 service AgentChannel {
   rpc ControlStream(stream AgentEnvelope) returns (stream ServerEnvelope);
+  // Carries one interactive session: a terminal, a remote desktop or a file
+  // transfer. The agent opens it after receiving OpenSession on the control
+  // stream, and its first frame must attach to that session. Each session has
+  // its own HTTP/2 stream, so bulk transfers never delay control messages.
+  rpc SessionStream(stream SessionFrame) returns (stream SessionFrame);
 }
 
 message AgentEnvelope {
@@ -19,6 +24,7 @@ message AgentEnvelope {
     JobOutput job_output = 4;
     JobStatus job_status = 5;
     ReconcileState reconcile_state = 6;
+    FileResponse file_response = 7;
   }
 }
 
@@ -28,6 +34,8 @@ message ServerEnvelope {
     RunJob run_job = 2;
     CancelJob cancel_job = 3;
     ResumeInstruction resume_instruction = 4;
+    OpenSession open_session = 5;
+    FileRequest file_request = 6;
   }
 }
 
@@ -94,4 +102,71 @@ message ReconcileCompletedJob {
 
 message ResumeInstruction {
   repeated string known_running_job_ids = 1;
+}
+
+enum SessionKind {
+  SESSION_KIND_UNSPECIFIED = 0;
+  // An interactive shell on a pseudo-terminal.
+  SESSION_KIND_TERMINAL = 1;
+  // Screen streaming with mouse and keyboard input.
+  SESSION_KIND_DESKTOP = 2;
+  // Streams a file, or a zip of several paths, from the agent.
+  SESSION_KIND_FILE_DOWNLOAD = 3;
+  // Streams a file to the agent.
+  SESSION_KIND_FILE_UPLOAD = 4;
+}
+
+// Asks the agent to open a SessionStream for a new session.
+message OpenSession {
+  string session_id = 1;
+  SessionKind kind = 2;
+  // Kind-specific parameters as JSON, for example {"cols":120,"rows":32}.
+  string params_json = 3;
+  // The operator the session is for, recorded in the agent's log.
+  string operator_id = 4;
+}
+
+message SessionFrame {
+  oneof payload {
+    // First frame from the agent on a new stream.
+    SessionAttach attach = 1;
+    // Raw bytes: terminal I/O, file content or encoded screen updates.
+    bytes data = 2;
+    // A JSON control message, such as a resize, an input event or progress.
+    string control = 3;
+    // Either side: the session is over.
+    SessionEnd end = 4;
+  }
+}
+
+message SessionAttach {
+  string session_id = 1;
+  // Set when the agent cannot serve the session, for example because the
+  // feature is disabled, the path does not exist or there is no display.
+  string error = 2;
+}
+
+message SessionEnd {
+  string reason = 1;
+  int32 exit_code = 2;
+  string error = 3;
+}
+
+// A small file-system operation (list, stat, mkdir, rename, delete) answered
+// with a FileResponse on the control stream.
+message FileRequest {
+  string request_id = 1;
+  string op = 2;
+  string params_json = 3;
+  string operator_id = 4;
+}
+
+message FileResponse {
+  string request_id = 1;
+  bool ok = 2;
+  string error = 3;
+  // not_found, permission_denied, already_exists, invalid_argument,
+  // unsupported or io.
+  string error_code = 4;
+  string result_json = 5;
 }

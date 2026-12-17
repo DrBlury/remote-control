@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"strings"
@@ -17,8 +18,9 @@ type ctxKey string
 const operatorCtxKey ctxKey = "operator"
 
 type Operator struct {
-	ID    string
-	Roles []string
+	ID          string
+	DisplayName string
+	Roles       []string
 }
 
 type RoleStore interface {
@@ -30,23 +32,43 @@ type Config struct {
 	DevToken     string
 	OIDCIssuer   string
 	OIDCAudience string
+	// AllowOperatorTokens enables unauthenticated "operator:<id>" bearer
+	// tokens that impersonate any operator. Development/testing only.
+	AllowOperatorTokens bool
+	// StaticTokens maps opaque bearer tokens to operator ids.
+	StaticTokens []StaticToken
+}
+
+// StaticToken is a pre-shared bearer token bound to an operator and roles.
+type StaticToken struct {
+	OperatorID  string
+	DisplayName string
+	Roles       []string
+	Token       string
 }
 
 type Authenticator struct {
-	devToken string
-	store    RoleStore
+	devToken            string
+	allowOperatorTokens bool
+	staticTokens        []StaticToken
+	store               RoleStore
 
 	oidcVerifier *oidc.IDTokenVerifier
 }
 
+// New creates a development authenticator: the dev token maps to dev-admin and
+// "operator:<id>" impersonation tokens are accepted. Use NewWithConfig for
+// production deployments.
 func New(devToken string, store RoleStore) *Authenticator {
-	return &Authenticator{devToken: devToken, store: store}
+	return &Authenticator{devToken: devToken, allowOperatorTokens: true, store: store}
 }
 
 func NewWithConfig(ctx context.Context, cfg Config, store RoleStore) (*Authenticator, error) {
 	auth := &Authenticator{
-		devToken: cfg.DevToken,
-		store:    store,
+		devToken:            cfg.DevToken,
+		allowOperatorTokens: cfg.AllowOperatorTokens,
+		staticTokens:        cfg.StaticTokens,
+		store:               store,
 	}
 	if cfg.OIDCIssuer == "" {
 		return auth, nil
@@ -66,13 +88,24 @@ func NewWithConfig(ctx context.Context, cfg Config, store RoleStore) (*Authentic
 	return auth, nil
 }
 
+// Enabled reports whether any operator authentication mechanism is configured.
+func (a *Authenticator) Enabled() bool {
+	return a.devToken != "" || a.allowOperatorTokens || len(a.staticTokens) > 0 || a.oidcVerifier != nil
+}
+
+// RequireOperator authenticates the bearer token carried in gRPC metadata.
 func (a *Authenticator) RequireOperator(ctx context.Context) (Operator, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
 		return Operator{}, status.Error(codes.Unauthenticated, "missing metadata")
 	}
+	return a.Authenticate(ctx, first(md.Get("authorization")))
+}
 
-	authHeader := first(md.Get("authorization"))
+// Authenticate validates an HTTP-style "Bearer <token>" authorization value
+// and resolves the operator with its roles. Errors are gRPC status errors.
+func (a *Authenticator) Authenticate(ctx context.Context, authHeader string) (Operator, error) {
+	authHeader = strings.TrimSpace(authHeader)
 	if authHeader == "" {
 		return Operator{}, status.Error(codes.Unauthenticated, "missing authorization header")
 	}
@@ -96,22 +129,31 @@ func (a *Authenticator) RequireOperator(ctx context.Context) (Operator, error) {
 	if err != nil {
 		return Operator{}, status.Errorf(codes.Internal, "list operator roles: %v", err)
 	}
-	if len(roles) == 0 && token == a.devToken {
+	if len(roles) == 0 && a.devToken != "" && constantTimeEqual(token, a.devToken) {
 		roles = []string{"admin"}
 	}
 	if len(roles) == 0 {
 		return Operator{}, status.Error(codes.PermissionDenied, "operator has no roles")
 	}
 
-	op := Operator{ID: operatorID, Roles: roles}
+	op := Operator{ID: operatorID, DisplayName: displayName, Roles: roles}
 	return op, nil
 }
 
 func (a *Authenticator) resolveToken(ctx context.Context, token string) (operatorID string, displayName string, err error) {
-	if a.devToken != "" && token == a.devToken {
+	if a.devToken != "" && constantTimeEqual(token, a.devToken) {
 		return "dev-admin", "Development Admin", nil
 	}
-	if strings.HasPrefix(token, "operator:") {
+	for _, static := range a.staticTokens {
+		if constantTimeEqual(token, static.Token) {
+			name := static.DisplayName
+			if name == "" {
+				name = static.OperatorID
+			}
+			return static.OperatorID, name, nil
+		}
+	}
+	if a.allowOperatorTokens && strings.HasPrefix(token, "operator:") {
 		value := strings.TrimPrefix(token, "operator:")
 		if value == "" {
 			return "", "", errors.New("invalid operator token")
@@ -164,6 +206,13 @@ func WithOperator(ctx context.Context, op Operator) context.Context {
 func OperatorFromContext(ctx context.Context) (Operator, bool) {
 	op, ok := ctx.Value(operatorCtxKey).(Operator)
 	return op, ok
+}
+
+func constantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 func first(values []string) string {

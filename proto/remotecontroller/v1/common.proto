@@ -43,6 +43,8 @@ message AgentIdentity {
   string agent_version = 6;
   string api_version = 7;
   map<string, string> labels = 8;
+  // Optional features the agent serves: "terminal", "files", "desktop".
+  repeated string capabilities = 9;
 }
 
 message CommandSpec {

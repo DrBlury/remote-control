@@ -1,0 +1,53 @@
+[package]
+name = "remote-controller-agent"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["desktop"]
+# Remote desktop: screen capture and input injection. Builds without it
+# contain no code that can see or control a desktop.
+desktop = ["dep:enigo", "dep:jpeg-encoder", "dep:x11rb", "dep:xcap"]
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.46", features = ["serde"] }
+enigo = { version = "0.6.1", optional = true }
+gethostname = "1.1.0"
+hex = "0.4.3"
+jpeg-encoder = { version = "0.7.1", features = ["simd"], optional = true }
+pem = "4.0.1"
+portable-pty = "0.9"
+prost = "0.14.6"
+prost-types = "0.14.6"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "signal", "time", "fs", "io-util", "sync"] }
+tokio-stream = "0.1.19"
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tonic = { version = "0.14.11", features = ["tls-ring"] }
+tonic-prost = "0.14.11"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["json", "env-filter"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+# Remote desktop capture: X11 directly on Linux (no C libraries needed),
+# ScreenCaptureKit and DXGI through xcap elsewhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14.0", features = ["randr", "shm", "xfixes"], optional = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+xcap = { version = "0.10.1", default-features = false, optional = true }
+
+[build-dependencies]
+protoc-bin-vendored = "3.3.0"
+tonic-prost-build = "0.14.11"
+
+[dev-dependencies]
+rcgen = "0.14.12"
+tempfile = "3.27.0"

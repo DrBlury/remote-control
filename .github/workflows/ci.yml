@@ -6,6 +6,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   lint-test:
     runs-on: ubuntu-latest
@@ -34,34 +37,53 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: '1.27'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
       - name: Generate protobuf
         run: make proto
 
-      - name: Install frontend dependencies
-        working-directory: console/frontend
-        run: npm ci
+      - name: Install web client dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
 
-      - name: Frontend type-check
-        working-directory: console/frontend
+      - name: Web client type-check
+        working-directory: web
         run: npm run check
 
-      - name: Frontend build
-        working-directory: console/frontend
+      - name: Web client build
+        working-directory: web
         run: npm run build
 
-      - name: Console build
-        working-directory: console
-        run: go build ./...
+      - name: Build control plane (embedded web client)
+        working-directory: control-plane
+        run: go build -o /dev/null ./cmd/control-plane
+
+      - name: Build agent
+        working-directory: agent
+        run: cargo build --release --locked
 
       - name: Lint
         run: make lint
 
       - name: Test
-        run: make test
+        run: |
+          go test ./...
+          (cd control-plane && go test -race ./...)
+          (cd agent && cargo test --locked)

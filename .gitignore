@@ -4,9 +4,14 @@
 *.test
 *.out
 
+# Rust
+/agent/target/
+
 # Frontend
-console/frontend/node_modules/
-console/frontend/dist/
+web/node_modules/
+# Built web client (embedded by go:embed); only the placeholder is tracked.
+/control-plane/internal/webui/dist/*
+!/control-plane/internal/webui/dist/.gitkeep
 
 # Local dev certs
 /deploy/dev-certs/

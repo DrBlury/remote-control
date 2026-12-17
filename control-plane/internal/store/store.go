@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -43,13 +45,29 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// ErrFingerprintMismatch is returned when an agent id is already bound to a
+// different client certificate fingerprint.
+var ErrFingerprintMismatch = errors.New("agent id is bound to a different certificate fingerprint")
+
+// unboundFingerprintPrefix marks an agent whose certificate binding was reset by
+// an administrator; the next successful hello re-binds it (trust on first use).
+const unboundFingerprintPrefix = "unbound:"
+
+// UpsertAgent registers or refreshes an agent. An existing agent id is only
+// updated when the presented certificate fingerprint matches the bound one (or
+// the binding was explicitly reset), preventing one certificate holder from
+// taking over another agent's identity.
 func (s *Store) UpsertAgent(ctx context.Context, agent AgentRecord) error {
-	labelsJSON, err := json.Marshal(agent.Labels)
+	labels := agent.Labels
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labelsJSON, err := json.Marshal(labels)
 	if err != nil {
 		return fmt.Errorf("marshal labels: %w", err)
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO agents (id, fingerprint, hostname, os, arch, agent_version, status, labels, last_seen_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, now(), now())
 		ON CONFLICT (id) DO UPDATE SET
@@ -62,11 +80,42 @@ func (s *Store) UpsertAgent(ctx context.Context, agent AgentRecord) error {
 			labels = EXCLUDED.labels,
 			last_seen_at = now(),
 			updated_at = now()
-	`, agent.ID, agent.Fingerprint, agent.Hostname, agent.OS, agent.Arch, agent.AgentVersion, AgentStatusOnline, string(labelsJSON))
+		WHERE agents.fingerprint = EXCLUDED.fingerprint
+		OR agents.fingerprint LIKE ($9::text || '%')
+	`, agent.ID, agent.Fingerprint, agent.Hostname, agent.OS, agent.Arch, agent.AgentVersion, AgentStatusOnline, string(labelsJSON), unboundFingerprintPrefix)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "fingerprint") {
+			return fmt.Errorf("upsert agent: certificate already bound to another agent id: %w", ErrFingerprintMismatch)
+		}
 		return fmt.Errorf("upsert agent: %w", err)
 	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("upsert agent rows affected: %w", err)
+	}
+	if rows == 0 {
+		return ErrFingerprintMismatch
+	}
 	return nil
+}
+
+// ResetAgentIdentity clears an agent's certificate binding so the next
+// connection may present a new certificate (for example after rotation).
+func (s *Store) ResetAgentIdentity(ctx context.Context, agentID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE agents
+		SET fingerprint = $2::text || id, updated_at = now()
+		WHERE id = $1
+	`, agentID, unboundFingerprintPrefix)
+	if err != nil {
+		return false, fmt.Errorf("reset agent identity: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("reset agent identity rows affected: %w", err)
+	}
+	return rows == 1, nil
 }
 
 func (s *Store) CreateSession(ctx context.Context, agentID, remoteAddr string) (SessionRecord, error) {
@@ -81,16 +130,24 @@ func (s *Store) CreateSession(ctx context.Context, agentID, remoteAddr string) (
 	return SessionRecord{ID: sessionID, AgentID: agentID, RemoteAddr: remoteAddr}, nil
 }
 
-func (s *Store) Heartbeat(ctx context.Context, agentID string) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE agents
+// Heartbeat refreshes an agent's liveness. It reports whether the agent's
+// status changed as a result (for example stale -> online).
+func (s *Store) Heartbeat(ctx context.Context, agentID string) (bool, error) {
+	var previous string
+	err := s.db.QueryRowContext(ctx, `
+		UPDATE agents a
 		SET status = $2, last_seen_at = now(), updated_at = now()
-		WHERE id = $1
-	`, agentID, AgentStatusOnline)
+		FROM (SELECT id, status AS old_status FROM agents WHERE id = $1 FOR UPDATE) prev
+		WHERE a.id = prev.id
+		RETURNING prev.old_status
+	`, agentID, AgentStatusOnline).Scan(&previous)
 	if err != nil {
-		return fmt.Errorf("heartbeat update: %w", err)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("heartbeat update: %w", err)
 	}
-	return nil
+	return previous != AgentStatusOnline, nil
 }
 
 func (s *Store) UpdateAgentLiveness(ctx context.Context, staleAfter, offlineAfter time.Duration) (staleCount int64, offlineCount int64, err error) {
@@ -159,9 +216,12 @@ func (s *Store) EndSession(ctx context.Context, sessionID, reason string) error 
 		SET status = $3, updated_at = now()
 		WHERE a.id IN (SELECT agent_id FROM ended)
 		AND NOT EXISTS (
+			-- Every statement in a WITH sees the same snapshot, so the session
+			-- being ended still looks open here: exclude it explicitly.
 			SELECT 1
 			FROM agent_sessions s
 			WHERE s.agent_id = a.id
+			AND s.id <> $1
 			AND s.disconnected_at IS NULL
 		)
 	`, sessionID, reason, AgentStatusOffline)
@@ -177,7 +237,7 @@ func (s *Store) GetAgent(ctx context.Context, agentID string) (AgentRecord, erro
 		labelsJSON []byte
 	)
 	if err := s.db.QueryRowContext(ctx, `
-		SELECT id, fingerprint, hostname, os, arch, agent_version, status, labels, last_seen_at
+		SELECT id, fingerprint, hostname, os, arch, agent_version, status, labels, last_seen_at, created_at
 		FROM agents
 		WHERE id = $1
 	`, agentID).Scan(
@@ -190,6 +250,7 @@ func (s *Store) GetAgent(ctx context.Context, agentID string) (AgentRecord, erro
 		&agent.Status,
 		&labelsJSON,
 		&agent.LastSeenAt,
+		&agent.CreatedAt,
 	); err != nil {
 		return AgentRecord{}, fmt.Errorf("get agent: %w", err)
 	}
@@ -204,9 +265,9 @@ func (s *Store) ListAgents(ctx context.Context, pageSize, page uint32) ([]AgentR
 	}
 	offset := int(page) * int(pageSize)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, fingerprint, hostname, os, arch, agent_version, status, labels, last_seen_at
+		SELECT id, fingerprint, hostname, os, arch, agent_version, status, labels, last_seen_at, created_at
 		FROM agents
-		ORDER BY status DESC, last_seen_at DESC NULLS LAST
+		ORDER BY CASE status WHEN 'online' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END, last_seen_at DESC NULLS LAST, id ASC
 		LIMIT $1 OFFSET $2
 	`, pageSize, offset)
 	if err != nil {
@@ -230,6 +291,7 @@ func (s *Store) ListAgents(ctx context.Context, pageSize, page uint32) ([]AgentR
 			&agent.Status,
 			&labelsJSON,
 			&agent.LastSeenAt,
+			&agent.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan agent: %w", err)
 		}
@@ -470,13 +532,15 @@ func (s *Store) GetCommandTargets(ctx context.Context, commandID string) ([]Comm
 	return targets, nil
 }
 
-func (s *Store) ListRunningTargetsForCommand(ctx context.Context, commandID string) ([]CommandTargetRecord, error) {
+// ListActiveTargetsForCommand returns targets that may currently be executing
+// on an agent: assigned (delivered, not yet acknowledged) or running.
+func (s *Store) ListActiveTargetsForCommand(ctx context.Context, commandID string) ([]CommandTargetRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, command_id, agent_id, status, exit_code, error_reason, started_at, finished_at
 		FROM command_targets
-		WHERE command_id = $1 AND status = $2
+		WHERE command_id = $1 AND status IN ($2, $3)
 		ORDER BY created_at ASC
-	`, commandID, TargetStatusRunning)
+	`, commandID, TargetStatusAssigned, TargetStatusRunning)
 	if err != nil {
 		return nil, fmt.Errorf("query running command targets: %w", err)
 	}
@@ -612,6 +676,29 @@ func (s *Store) MarkTargetAssigned(ctx context.Context, targetID string) (bool, 
 	return rows == 1, nil
 }
 
+// RevertTargetToPending moves an assigned target back to pending, used when a
+// dispatch could not be delivered to the agent.
+func (s *Store) RevertTargetToPending(ctx context.Context, targetID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE command_targets
+		SET status = $2, scheduled_at = NULL, updated_at = now()
+		WHERE id = $1 AND status = $3
+	`, targetID, TargetStatusPending, TargetStatusAssigned)
+	if err != nil {
+		return false, fmt.Errorf("revert target to pending: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("rows affected revert: %w", err)
+	}
+	if rows == 1 {
+		if _, err := s.updateCommandStatusByTarget(ctx, targetID); err != nil {
+			return false, err
+		}
+	}
+	return rows == 1, nil
+}
+
 func (s *Store) MarkTargetRunning(ctx context.Context, targetID string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE command_targets
@@ -633,13 +720,16 @@ func (s *Store) MarkTargetRunning(ctx context.Context, targetID string) (bool, e
 	return rows == 1, nil
 }
 
-func (s *Store) ListRunningTargetIDsForAgent(ctx context.Context, agentID string) ([]string, error) {
+// ListActiveTargetIDsForAgent returns target ids the server considers in
+// flight on the agent (assigned or running). Used for reconnect
+// reconciliation: the agent keeps these and cancels anything else.
+func (s *Store) ListActiveTargetIDsForAgent(ctx context.Context, agentID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id
 		FROM command_targets
-		WHERE agent_id = $1 AND status = $2
+		WHERE agent_id = $1 AND status IN ($2, $3)
 		ORDER BY created_at ASC
-	`, agentID, TargetStatusRunning)
+	`, agentID, TargetStatusAssigned, TargetStatusRunning)
 	if err != nil {
 		return nil, fmt.Errorf("list running targets for agent: %w", err)
 	}
@@ -819,16 +909,22 @@ func refreshCommandStatusTx(ctx context.Context, tx *sql.Tx, commandID string) e
 	return nil
 }
 
-func (s *Store) AppendOutputChunk(ctx context.Context, targetID string, seq uint64, stream string, payload []byte) error {
-	_, err := s.db.ExecContext(ctx, `
+// AppendOutputChunk persists one output chunk. It reports whether the chunk was
+// newly inserted (false for redelivered duplicates).
+func (s *Store) AppendOutputChunk(ctx context.Context, targetID string, seq uint64, stream string, payload []byte) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO command_output_chunks (command_target_id, seq, stream, payload)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (command_target_id, seq, stream) DO NOTHING
 	`, targetID, seq, stream, payload)
 	if err != nil {
-		return fmt.Errorf("insert output chunk: %w", err)
+		return false, fmt.Errorf("insert output chunk: %w", err)
 	}
-	return nil
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("rows affected output chunk: %w", err)
+	}
+	return rows == 1, nil
 }
 
 func (s *Store) ListOutputChunks(ctx context.Context, targetID string, fromSeq uint64, limit uint32) ([]OutputChunkRecord, error) {

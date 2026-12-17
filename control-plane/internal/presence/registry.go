@@ -14,6 +14,8 @@ type Connection struct {
 	AgentID   string
 	SessionID string
 	SendCh    chan *pb.ServerEnvelope
+	// Capabilities lists the optional features the agent announced.
+	Capabilities []string
 
 	mu     sync.RWMutex
 	closed bool
@@ -71,6 +73,26 @@ func (r *Registry) Send(agentID string, envelope *pb.ServerEnvelope) error {
 	}
 
 	return conn.send(envelope)
+}
+
+// SetCapabilities records the features announced by the agent's current
+// connection.
+func (r *Registry) SetCapabilities(agentID, sessionID string, capabilities []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if conn := r.connections[agentID]; conn != nil && conn.SessionID == sessionID {
+		conn.Capabilities = append([]string(nil), capabilities...)
+	}
+}
+
+// Capabilities returns the features of a connected agent, or nil.
+func (r *Registry) Capabilities(agentID string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if conn := r.connections[agentID]; conn != nil {
+		return append([]string(nil), conn.Capabilities...)
+	}
+	return nil
 }
 
 func (r *Registry) IsOnline(agentID string) bool {

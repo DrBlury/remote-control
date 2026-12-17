@@ -404,6 +404,59 @@ func TestOperationalCountQueries(t *testing.T) {
 	}
 }
 
+func TestEndSessionMarksAgentOfflineOnlyWithoutOtherSessions(t *testing.T) {
+	dsn := mustCreateTestDatabase(t)
+	st, err := New(dsn)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := ApplyMigrationsFromDir(ctx, st.DB(), migrationsDir(t)); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+
+	agent := AgentRecord{ID: "agent-sessions", Fingerprint: "fp-sessions", Hostname: "h", OS: "linux", Arch: "amd64", AgentVersion: "test"}
+	if err := st.UpsertAgent(ctx, agent); err != nil {
+		t.Fatalf("upsert agent: %v", err)
+	}
+	statusOf := func() string {
+		t.Helper()
+		got, err := st.GetAgent(ctx, agent.ID)
+		if err != nil {
+			t.Fatalf("get agent: %v", err)
+		}
+		return got.Status
+	}
+
+	// A reconnect can overlap the old stream: ending the old session while the
+	// new one is open must keep the agent online.
+	oldSession, err := st.CreateSession(ctx, agent.ID, "10.0.0.1:1000")
+	if err != nil {
+		t.Fatalf("create old session: %v", err)
+	}
+	newSession, err := st.CreateSession(ctx, agent.ID, "10.0.0.1:1001")
+	if err != nil {
+		t.Fatalf("create new session: %v", err)
+	}
+	if err := st.EndSession(ctx, oldSession.ID, "replaced"); err != nil {
+		t.Fatalf("end old session: %v", err)
+	}
+	if got := statusOf(); got != AgentStatusOnline {
+		t.Fatalf("expected agent to stay online while a session is open, got %q", got)
+	}
+
+	// Ending the last open session marks the agent offline immediately.
+	if err := st.EndSession(ctx, newSession.ID, "stream closed"); err != nil {
+		t.Fatalf("end new session: %v", err)
+	}
+	if got := statusOf(); got != AgentStatusOffline {
+		t.Fatalf("expected agent offline after its last session ended, got %q", got)
+	}
+}
+
 func mustCreateTestDatabase(t *testing.T) string {
 	t.Helper()
 	base := os.Getenv("TEST_DATABASE_URL")

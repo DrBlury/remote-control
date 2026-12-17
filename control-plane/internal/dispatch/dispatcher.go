@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/drblury/remote-controller/control-plane/internal/events"
 	"github.com/drblury/remote-controller/control-plane/internal/presence"
 	"github.com/drblury/remote-controller/control-plane/internal/store"
 	pb "github.com/drblury/remote-controller/gen/proto/remotecontroller/v1"
@@ -18,26 +19,40 @@ import (
 
 type Sender interface {
 	Send(agentID string, envelope *pb.ServerEnvelope) error
+	IsOnline(agentID string) bool
 }
 
 type Dispatcher struct {
-	store  *store.Store
-	sender Sender
-	logger *slog.Logger
+	store     *store.Store
+	sender    Sender
+	publisher events.Publisher
+	logger    *slog.Logger
 }
 
 func New(st *store.Store, sender Sender, logger *slog.Logger) *Dispatcher {
+	return NewWithPublisher(st, sender, nil, logger)
+}
+
+// NewWithPublisher creates a dispatcher that also publishes target/command
+// state changes to the given publisher (may be nil).
+func NewWithPublisher(st *store.Store, sender Sender, publisher events.Publisher, logger *slog.Logger) *Dispatcher {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Dispatcher{
-		store:  st,
-		sender: sender,
-		logger: logger,
+		store:     st,
+		sender:    sender,
+		publisher: publisher,
+		logger:    logger,
 	}
 }
 
+// DispatchPendingForAgent delivers queued targets to a connected agent. Targets
+// for offline agents stay pending so the command does not appear to be running.
 func (d *Dispatcher) DispatchPendingForAgent(ctx context.Context, agentID string) error {
+	if !d.sender.IsOnline(agentID) {
+		return nil
+	}
 	targets, err := d.store.ListDispatchableTargetsForAgent(ctx, agentID)
 	if err != nil {
 		return fmt.Errorf("list dispatchable targets: %w", err)
@@ -50,6 +65,9 @@ func (d *Dispatcher) DispatchPendingForAgent(ctx context.Context, agentID string
 		}
 		if !assigned && target.Status != store.TargetStatusAssigned {
 			continue
+		}
+		if assigned {
+			d.publishTarget(target.CommandID, target.ID, agentID, store.TargetStatusAssigned)
 		}
 
 		var spec pb.CommandSpec
@@ -69,7 +87,14 @@ func (d *Dispatcher) DispatchPendingForAgent(ctx context.Context, agentID string
 		}
 
 		if err := d.sendWithRetry(ctx, agentID, envelope); err != nil {
-			d.logger.Warn("dispatch send failed", "agent_id", agentID, "target_id", target.ID, "error", err)
+			d.logger.Warn("dispatch send failed", "agent_id", agentID, "target_id", target.ID, "command_id", target.CommandID, "error", err)
+			// Not delivered: return to the queue so the command is not shown as
+			// running and the target is redispatched on the next connect.
+			if reverted, revertErr := d.store.RevertTargetToPending(ctx, target.ID); revertErr != nil {
+				d.logger.Warn("revert undelivered target failed", "target_id", target.ID, "error", revertErr)
+			} else if reverted {
+				d.publishTarget(target.CommandID, target.ID, agentID, store.TargetStatusPending)
+			}
 			continue
 		}
 	}
@@ -90,9 +115,25 @@ func (d *Dispatcher) HandleJobAck(ctx context.Context, agentID string, ack *pb.J
 	}
 
 	if ack.Accepted {
-		_, err := d.store.MarkTargetRunning(ctx, ack.CommandTargetId)
+		changed, err := d.store.MarkTargetRunning(ctx, ack.CommandTargetId)
 		if err != nil {
 			return fmt.Errorf("mark target running: %w", err)
+		}
+		if changed {
+			d.publishTarget(target.CommandID, target.ID, agentID, store.TargetStatusRunning)
+			return nil
+		}
+		if target.Status == store.TargetStatusCancelled {
+			// The command was cancelled after the job was delivered but before
+			// the agent acknowledged it: stop the job on the agent.
+			if err := d.sender.Send(agentID, &pb.ServerEnvelope{
+				Payload: &pb.ServerEnvelope_CancelJob{CancelJob: &pb.CancelJob{
+					JobId:  ack.CommandTargetId,
+					Reason: "command cancelled before start",
+				}},
+			}); err != nil {
+				d.logger.Warn("failed to cancel job acknowledged after cancellation", "agent_id", agentID, "target_id", ack.CommandTargetId, "error", err)
+			}
 		}
 		return nil
 	}
@@ -106,9 +147,12 @@ func (d *Dispatcher) HandleJobAck(ctx context.Context, agentID string, ack *pb.J
 		}
 	}
 
-	_, err = d.store.CompleteTarget(ctx, ack.CommandTargetId, store.TargetStatusFailed, nil, ack.Reason)
+	changed, err := d.store.CompleteTarget(ctx, ack.CommandTargetId, store.TargetStatusFailed, nil, ack.Reason)
 	if err != nil {
 		return fmt.Errorf("mark rejected target failed: %w", err)
+	}
+	if changed {
+		d.publishTarget(target.CommandID, target.ID, agentID, store.TargetStatusFailed)
 	}
 	return nil
 }
@@ -129,12 +173,20 @@ func (d *Dispatcher) HandleJobStatus(ctx context.Context, agentID string, status
 	if !isTerminalStatus(status.Status) {
 		switch status.Status {
 		case pb.CommandTargetStatus_COMMAND_TARGET_STATUS_RUNNING:
-			if _, err := d.store.MarkTargetRunning(ctx, status.CommandTargetId); err != nil {
+			changed, err := d.store.MarkTargetRunning(ctx, status.CommandTargetId)
+			if err != nil {
 				return fmt.Errorf("mark target running from status: %w", err)
 			}
+			if changed {
+				d.publishTarget(target.CommandID, target.ID, agentID, store.TargetStatusRunning)
+			}
 		case pb.CommandTargetStatus_COMMAND_TARGET_STATUS_ASSIGNED:
-			if _, err := d.store.MarkTargetAssigned(ctx, status.CommandTargetId); err != nil {
+			changed, err := d.store.MarkTargetAssigned(ctx, status.CommandTargetId)
+			if err != nil {
 				return fmt.Errorf("mark target assigned from status: %w", err)
+			}
+			if changed {
+				d.publishTarget(target.CommandID, target.ID, agentID, store.TargetStatusAssigned)
 			}
 		default:
 			d.logger.Info("ignoring non-terminal job status", "target_id", status.CommandTargetId, "status", status.Status.String())
@@ -156,6 +208,8 @@ func (d *Dispatcher) HandleJobStatus(ctx context.Context, agentID string, status
 	}
 	if !changed {
 		d.logger.Info("ignoring duplicate terminal status", "target_id", status.CommandTargetId)
+	} else {
+		d.publishTarget(target.CommandID, target.ID, agentID, storeStatus)
 	}
 
 	if target.AgentID != "" {
@@ -212,6 +266,19 @@ func (d *Dispatcher) sendWithRetry(ctx context.Context, agentID string, envelope
 		return nil
 	}
 	return lastErr
+}
+
+func (d *Dispatcher) publishTarget(commandID, targetID, agentID, status string) {
+	if d.publisher == nil {
+		return
+	}
+	d.publisher.Publish(events.Event{
+		Type:      events.TypeCommand,
+		CommandID: commandID,
+		TargetID:  targetID,
+		AgentID:   agentID,
+		Status:    status,
+	})
 }
 
 func isBusyAck(reason string) bool {

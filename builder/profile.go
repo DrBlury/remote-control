@@ -22,6 +22,9 @@ type BuildProfile struct {
 	GOOS      string `json:"goos"`
 	GOARCH    string `json:"goarch"`
 	OutputDir string `json:"output_dir"`
+	// RustTarget overrides the agent's Rust target triple derived from
+	// GOOS/GOARCH, for example "x86_64-unknown-linux-musl".
+	RustTarget string `json:"rust_target,omitempty"`
 }
 
 type AgentProfile struct {
@@ -37,6 +40,10 @@ type AgentProfile struct {
 	CACertPath          string  `json:"ca_cert_path"`
 	CertPath            string  `json:"cert_path"`
 	KeyPath             string  `json:"key_path"`
+	// DisabledFeatures lists interactive features the agent refuses
+	// ("desktop", "terminal", "files"). Listing "desktop" also leaves screen
+	// capture and input injection out of the binary.
+	DisabledFeatures []string `json:"disabled_features,omitempty"`
 }
 
 type RemoteHostProfile struct {
@@ -241,6 +248,11 @@ func validateProfile(profile Profile) error {
 	} {
 		if strings.TrimSpace(field.value) == "" {
 			return fmt.Errorf("%s is required", field.name)
+		}
+	}
+	for _, feature := range profile.Agent.DisabledFeatures {
+		if !agentFeatures[strings.TrimSpace(feature)] {
+			return fmt.Errorf("agent.disabled_features: unknown feature %q (known: desktop, terminal, files)", feature)
 		}
 	}
 

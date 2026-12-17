@@ -1,0 +1,12 @@
+{
+  "name": "Remote Controller",
+  "colors": {
+    "ink": "#0A0D14",
+    "night": "#070A11",
+    "paper": "#F5F6FA",
+    "highlight": "#FFFFFF",
+    "accent": "#FF653A",
+    "online": "#34D399",
+    "charcoal": "#111214"
+  }
+}
